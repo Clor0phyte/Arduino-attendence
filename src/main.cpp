@@ -15,7 +15,12 @@
 #define LED_RED 7
 #define BUZZER_PIN 4
 
-static const char* RFID_DEVICE_KEY = "198a4dda8b259a382679a00c07c6e5262efa07f2be89b4fb935d314d1251f053";
+#ifndef RFID_DEVICE_KEY
+#define RFID_DEVICE_KEY ""
+#endif
+static const char* DEVICE_API_TOKEN = RFID_DEVICE_KEY;
+uint32_t scanRevision = 0;
+uint32_t studentsRevision = 0;
 
 MFRC522 rfid(SS_PIN, RST_PIN);
 WebServer server(80);
@@ -189,8 +194,10 @@ var studentsCache = [];
 var selectedStudentId = null;
 var matchedStudentId = null;
 var isolatedStudentId = null;
-var lastSeenUid = "";
-var wasOk = false;
+var lastMatchedScan = null;
+var studentsRevision = null;
+var polling = false;
+var studentsRequest = 0;
 
 function validateSaveForm() {
   var apPass = document.getElementById("apPass").value;
@@ -280,8 +287,11 @@ async function setDeviceMode(mode) {
 }
 
 async function poll() {
+  if (polling) return;
+  polling = true;
   try {
     var res = await fetch("/status");
+    if (!res.ok) throw new Error("HTTP " + res.status);
     var data = await res.json();
     applyModeUi(data.mode || "work");
 
@@ -290,32 +300,31 @@ async function poll() {
     document.getElementById("apiShow").textContent = data.apiUrl;
 
     var stEl = document.getElementById("scanStatus");
-    if (data.mode === "admin" && data.pending === "" && data.uid && data.uid !== "—") {
+    if (data.mode === "admin" && data.pending === "" && data.scanStatus.startsWith("Скановано UID:")) {
       var owner = findStudentByUid(data.uid);
-      if (owner) {
+      if (owner && data.scanRevision !== lastMatchedScan) {
+        lastMatchedScan = data.scanRevision;
         matchedStudentId = owner.id;
         isolatedStudentId = owner.id;
-        stEl.textContent = "Картка приписана до: #" + owner.id + " - " + owner.name;
-        stEl.className = "status-line ok";
-      } else {
+        renderStudents();
+      } else if (!owner && matchedStudentId !== null) {
         matchedStudentId = null;
-        stEl.textContent = "Картка не приписана до жодного студента";
-        stEl.className = "status-line warn";
-      }
-      updateRestoreButton();
-      if (data.uid !== lastSeenUid) {
-        lastSeenUid = data.uid;
+        isolatedStudentId = null;
         renderStudents();
       }
+      stEl.textContent = owner
+        ? "Картка приписана до: #" + owner.id + " - " + owner.name
+        : "Картка не приписана до жодного студента";
+      stEl.className = "status-line " + (owner ? "ok" : "warn");
     } else {
       stEl.textContent = data.scanStatus;
       stEl.className = "status-line " + (data.lastOk ? "ok" : "warn");
     }
 
-    if (data.lastOk && !wasOk && data.scanStatus.indexOf("прив") !== -1) {
+    if (studentsRevision !== null && data.studentsRevision !== studentsRevision) {
       loadStudents();
     }
-    wasOk = !!data.lastOk;
+    studentsRevision = data.studentsRevision;
 
     var wEl = document.getElementById("wifiState");
     if (data.connected) {
@@ -336,7 +345,13 @@ async function poll() {
       apiInput.value = data.apiUrl || "";
       apiInput.dataset.loaded = "1";
     }
-  } catch (e) {}
+  } catch (e) {
+    var status = document.getElementById("wifiState");
+    status.textContent = "Термінал недоступний";
+    status.className = "warn";
+  } finally {
+    polling = false;
+  }
 }
 
 async function armRewrite() {
@@ -350,13 +365,19 @@ async function cancelPendingAction() {
 }
 
 async function loadStudents() {
+  var request = ++studentsRequest;
   var tbody = document.getElementById("studentsBody");
   tbody.innerHTML = "<tr><td colspan=\"4\" class=\"empty-msg\">Оновлення...</td></tr>";
   try {
     var res = await fetch("/api-proxy/students");
-    studentsCache = await res.json();
+    if (!res.ok) throw new Error("HTTP " + res.status);
+    var students = await res.json();
+    if (!Array.isArray(students)) throw new Error("Invalid student list");
+    if (request !== studentsRequest) return;
+    studentsCache = students;
     renderStudents();
   } catch (e) {
+    if (request !== studentsRequest) return;
     tbody.innerHTML = "<tr><td colspan=\"4\" class=\"empty-msg\">Не вдалося завантажити список</td></tr>";
   }
 }
@@ -395,10 +416,14 @@ function renderStudents() {
       : "<span class=\"uid-empty\">не прив&#39;язано</span>";
 
     tr.innerHTML =
-      "<td>#" + st.id + "</td>" +
+      "<td>#" + escapeHtml(st.id) + "</td>" +
       "<td>" + escapeHtml(st.name || "") + "</td>" +
       "<td>" + uidHtml + "</td>" +
-      "<td><button type=\"button\" class=\"sm-btn bind\" onclick=\"quickArm(" + st.id + ")\">" + (hasUid ? "Замінити" : "Прив&#39;язати") + "</button></td>";
+      "<td><button type=\"button\" class=\"sm-btn bind\">" + (hasUid ? "Замінити" : "Прив&#39;язати") + "</button></td>";
+
+    tr.querySelector("button").onclick = function() {
+      quickArm(st.id);
+    };
 
     tr.onclick = function(e) {
       if (e.target.tagName === "BUTTON") return;
@@ -573,6 +598,7 @@ String joinUrl(const String &path) {
 }
 
 bool startApiRequest(HTTPClient &http, WiFiClient &plainClient, WiFiClientSecure &tlsClient, const String &url, bool withJsonBody) {
+  if (DEVICE_API_TOKEN[0] == '\0') return false;
   bool ok = false;
   if (url.startsWith("https://")) {
     tlsClient.setInsecure();
@@ -582,7 +608,9 @@ bool startApiRequest(HTTPClient &http, WiFiClient &plainClient, WiFiClientSecure
   }
   if (!ok) return false;
 
-  http.addHeader("Authorization", String("Bearer ") + RFID_DEVICE_KEY);
+  http.setConnectTimeout(4000);
+  http.setTimeout(5000);
+  http.addHeader("Authorization", String("Bearer ") + DEVICE_API_TOKEN);
   http.addHeader("Accept", "application/json");
   if (withJsonBody) {
     http.addHeader("Content-Type", "application/json");
@@ -634,6 +662,8 @@ bool performCheckIn(const String &uid) {
   if (checkedIn || alreadyPresent) {
     String stateName = checkedIn ? "Відмічено" : "Вже присутній";
     lastStatusText = stateName + " (event_id: " + String(eventId) + ")";
+    // Розкоментуйте разом із блоком ротації UID.
+    // if (checkedIn && !alreadyPresent) rotateUidAfterCheckIn(uid, eventId);
     return true;
   }
 
@@ -769,6 +799,8 @@ void handleStatus() {
   doc["uid"] = lastCardUid;
   doc["scanStatus"] = lastStatusText;
   doc["lastOk"] = lastOk;
+  doc["scanRevision"] = scanRevision;
+  doc["studentsRevision"] = studentsRevision;
 
   String out;
   serializeJson(doc, out);
@@ -786,7 +818,12 @@ void handleSetMode() {
     return;
   }
 
-  String nextMode = String((const char *)(doc["mode"] | "work"));
+  String nextMode = String(doc["mode"] | "");
+  if (nextMode != "work" && nextMode != "admin") {
+    server.send(400, "text/plain", "Invalid mode");
+    return;
+  }
+  lastCardUid = "—";
   pendingAction = "";
   bindStudentId = 0;
   bindExpectedUid = "";
@@ -843,7 +880,12 @@ void handleBindArm() {
     return;
   }
 
-  bindStudentId = doc["id"] | 0;
+  int studentId = doc["id"] | 0;
+  if (studentId <= 0) {
+    server.send(400, "text/plain", "Invalid student ID");
+    return;
+  }
+  bindStudentId = studentId;
   bindStudentName = String((const char *)(doc["name"] | ""));
   if (doc["expected_rfid_uid"].isNull()) {
     bindExpectedUid = "";
@@ -950,7 +992,7 @@ void loop() {
   }
 
   String scannedUid = formatUidClean(rfid.uid.uidByte, rfid.uid.size);
-  Serial.println("UID: " + scannedUid);
+  ++scanRevision;
 
   if (pendingAction == "rewrite") {
     String pair = "";
@@ -969,6 +1011,11 @@ void loop() {
 
   if (pendingAction == "bind" && bindStudentId > 0) {
     pendingAction = "";
+    int studentId = bindStudentId;
+    String expectedUid = bindExpectedUid;
+    bindStudentId = 0;
+    bindExpectedUid = "";
+    bindStudentName = "";
     if (WiFi.status() != WL_CONNECTED) {
       lastStatusText = "Немає підключення до Wi-Fi";
       signalWifiError();
@@ -976,11 +1023,9 @@ void loop() {
       rfid.PCD_StopCrypto1();
       return;
     }
-    bool ok = performBindCard(bindStudentId, scannedUid, bindExpectedUid);
-    bindStudentId = 0;
-    bindExpectedUid = "";
-    bindStudentName = "";
+    bool ok = performBindCard(studentId, scannedUid, expectedUid);
     if (ok) {
+      ++studentsRevision;
       signalSuccess();
     } else {
       signalApiError();
